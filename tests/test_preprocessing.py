@@ -27,6 +27,15 @@ class TestNormalizeText:
         assert normalize_text("เหี้ย!!!") == "เหี้ย"
         assert normalize_text("ขอบคุณค่ะ 😊") == "ขอบคุณค่ะ"
 
+    def test_lookalike_latin_after_thai(self):
+        assert normalize_text("เหี้e") == "เหี้ย"
+
+    def test_lookalike_does_not_rewrite_english_words(self):
+        assert normalize_text("OK ครับ") == "ok ครับ"
+
+    def test_keeps_rude_emoji_as_token(self):
+        assert "emoji_rude" in normalize_text("มึง 🖕")
+
     def test_lowercases_latin(self):
         assert normalize_text("OK ครับ") == "ok ครับ"
 

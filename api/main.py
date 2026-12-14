@@ -44,10 +44,13 @@ class PredictResponse(BaseModel):
     label: int = Field(..., description="0 = polite, 1 = profanity")
     category: str = Field(..., description="'polite' or 'profanity'")
     confidence: float = Field(..., description="Probability of the predicted class (0-1)")
-    needs_review: bool = Field(..., description="True when confidence < threshold")
+    needs_review: bool = Field(..., description="True when P(profanity) is near the decision threshold")
     threshold: float
+    decision_threshold: float = Field(..., description="Cut on P(profanity); tuned at train time")
     profanity_probability: float
     polite_probability: float
+    decision_source: str = Field("ml", description="'ml', 'hybrid', or 'allowlist'")
+    lexicon_hits: List[str] = Field(default_factory=list)
 
 
 class BatchPredictRequest(BaseModel):
@@ -74,6 +77,8 @@ def info() -> dict:
     return {
         "model_path": str(config.MODEL_PATH.relative_to(config.PROJECT_ROOT)),
         "threshold": predictor.threshold,
+        "decision_threshold": predictor.decision_threshold,
+        "review_margin": predictor.review_margin,
         "selected_config": meta.get("selected_config"),
         "ngram_range": meta.get("ngram_range"),
         "trained_at": meta.get("trained_at"),

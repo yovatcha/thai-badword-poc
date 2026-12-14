@@ -97,11 +97,13 @@ def main() -> None:
     predictor = ProfanityPredictor()
     df = load_dataset()
     _, test_df = split_dataset(df)
-    y_pred = predictor.pipeline.predict(test_df["text"].tolist())
+    results = predictor.predict_batch(test_df["text"].tolist())
+    y_pred = [r["label"] for r in results]
     metrics = compute_metrics(test_df["label"].tolist(), y_pred)
 
     print(f"Model: {config.MODEL_PATH.relative_to(config.PROJECT_ROOT)}")
-    print(f"Held-out test set: {len(test_df)} rows\n")
+    print(f"Decision threshold: {predictor.decision_threshold:.3f}  review margin: {predictor.review_margin:.3f}")
+    print(f"Held-out test set: {len(test_df)} rows (pipeline + lexicon)\n")
     print(format_metrics(metrics))
     print()
     print(classification_report(test_df["label"], y_pred, target_names=["polite", "profanity"]))

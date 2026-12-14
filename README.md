@@ -71,16 +71,18 @@ pytest
 ```text
 thai-bad-word-detect-poc/
 ├── data/
-│   └── dataset.csv             # 470 rows, balanced 235/235
+│   └── dataset.csv             # polite / profanity rows for the POC
 ├── models/                     # สร้างโดย src.train (git-ignored)
 │   ├── profanity_model.joblib  # sklearn Pipeline ทั้งชุด (preprocess + tfidf + clf)
-│   └── model_metadata.json     # config ที่เลือก + metrics ของทุก config
+│   └── model_metadata.json     # config ที่เลือก + tuned threshold + metrics
 ├── reports/
 │   └── evaluation.md           # evaluation report (สร้างโดย src.train)
 ├── src/
-│   ├── config.py               # paths, threshold, split settings
+│   ├── config.py               # paths, costs, threshold, split settings
 │   ├── data.py                 # load + stratified split
-│   ├── preprocessing.py        # normalize → tokenize → stopwords → join
+│   ├── preprocessing.py        # normalize (lookalike/emoji) → tokenize → stopwords → join
+│   ├── lexicon.py              # hybrid gazetteer + context allowlist
+│   ├── threshold.py            # precision-recall / cost-based decision threshold
 │   ├── train.py                # train / compare configs / save
 │   ├── evaluate.py             # metrics + probe cases CLI
 │   └── predict.py              # ProfanityPredictor + CLI demo
@@ -97,7 +99,7 @@ thai-bad-word-detect-poc/
 
 ## 4. Dataset
 
-`data/dataset.csv` มี 470 แถว (polite 235 / profanity 235) เขียนขึ้นเองสำหรับ POC ประกอบด้วย
+`data/dataset.csv` มี ~580 แถว เขียนขึ้นเองสำหรับ POC ประกอบด้วย
 
 * ข้อความสุภาพทั่วไป: ทักทาย ขอบคุณ ขอความช่วยเหลือ งาน อาหาร ท่องเที่ยว ฯลฯ
 * **hard negatives**: ข้อความบ่น/ไม่พอใจ/อารมณ์ลบ แต่ไม่มีคำหยาบ (`ไม่พอใจกับบริการครั้งนี้เลยครับ`)
@@ -123,8 +125,9 @@ pipeline เดียวกัน 100% ทั้ง training และ inference
 ```text
 raw text
   ↓ normalize_text   NFC + pythainlp.normalize, lowercase,
-                     ยุบตัวซ้ำ ≥3 → 1 ("มึงงง"→"มึง"), ลบ punctuation/emoji,
-                     ปิดช่องว่าง/ขีดระหว่างอักษรไทย ("สั ส"→"สัส", "ไอ-สัส"→"ไอสัส")
+                     ยุบตัวซ้ำ ≥3 → 1 ("มึงงง"→"มึง"), เก็บ 🖕 เป็น `emoji_rude`,
+                     ปิดช่องว่าง/ขีดระหว่างอักษรไทย ("สั ส"→"สัส", "ไอ-สัส"→"ไอสัส"),
+                     lookalike หลังตัวไทย (`เหี้e`→`เหี้ย`, `สัs`→`สัส`)
   ↓ tokenize         PyThaiNLP newmm
   ↓ remove_stopwords PyThaiNLP stopwords − PROTECTED_WORDS
   ↓ tokens_to_text   join ด้วย space → ป้อน TfidfVectorizer(tokenizer=str.split)
@@ -144,67 +147,67 @@ raw text
 
 ## 6. TF-IDF
 
-`TfidfVectorizer` (sublinear TF) รับ token string จาก preprocessing ทดลอง 2 configs
+`TfidfVectorizer` (sublinear TF) รับ token string จาก preprocessing ทดลอง 3 configs
 
-* Model A: `ngram_range=(1, 1)` unigram
-* Model B: `ngram_range=(1, 2)` unigram + bigram
+* Model A: word `ngram_range=(1, 1)` unigram
+* Model B: word `ngram_range=(1, 2)` unigram + bigram
+* Model C: word unigram + `char_wb` n-grams `(2, 5)` (FeatureUnion) — ทน typo / substring ของคำที่ train ไม่เคยเห็นทั้งคำ
 
 ## 7. Logistic Regression
 
 `LogisticRegression(C=5, class_weight="balanced", max_iter=1000)` ใน `Pipeline`
 
 ```text
-Raw Thai Text → preprocess → TfidfVectorizer → LogisticRegression → predict_proba
+Raw Thai Text → preprocess → TF-IDF (word ± char) → LogisticRegression → predict_proba
+                 → lexicon / allowlist blend → decision threshold
 ```
 
 ## 8. Train / Test & Evaluation
 
-* Stratified split 80/20 (`random_state=42`) → train 376 / test 94
+* Stratified split 80/20 (`random_state=42`) → ดูจำนวนล่าสุดใน evaluation report
 * 5-fold stratified cross-validation บน training split (F1)
+* Decision threshold tune จาก CV `predict_proba` (cost = FP×1.0 + FN×1.5 โดย default)
 * ไม่ใช้ training accuracy เป็นตัวตัดสิน (แสดงไว้เพื่อเช็ค over-fitting เท่านั้น)
 
-ผลจาก `python -m src.train` (ดูรายละเอียดใน [`reports/evaluation.md`](reports/evaluation.md))
+ผลจาก `python -m src.train` (pipeline อย่างเดียว, ดู [`reports/evaluation.md`](reports/evaluation.md))
 
-| Model                         | Accuracy | Precision | Recall | F1    | CV F1 (5-fold) | FP | FN | Vocab |
-|-------------------------------|---------:|----------:|-------:|------:|---------------:|---:|---:|------:|
-| A: TF-IDF unigram             | 0.979    | 1.000     | 0.957  | 0.978 | 0.956 ± 0.022  | 0  | 2  | 400   |
-| B: TF-IDF unigram + bigram    | 0.979    | 1.000     | 0.957  | 0.978 | 0.953 ± 0.026  | 0  | 2  | 902   |
+| Model | Accuracy | Precision | Recall | F1 | CV F1 | FP | FN | Vocab | t |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| A: word unigram | 0.932 | 0.938 | 0.938 | 0.938 | 0.960 | 4 | 4 | 439 | 0.490 |
+| B: word unigram+bigram | 0.940 | 0.938 | 0.953 | 0.946 | 0.956 | 4 | 3 | 1027 | 0.434 |
+| C: word unigram + char_wb 2–5 **(selected)** | 0.940 | 0.913 | 0.984 | 0.947 | 0.978 | 6 | 1 | 5740 | 0.326 |
 
-**สรุป**: บน dataset นี้ทั้งสอง config ให้ผลบน test set เท่ากัน bigram ไม่ช่วยเพราะข้อความสั้น (ส่วนมาก 1–5 tokens หลังตัด stopwords)
-และ bigram ส่วนใหญ่โผล่แค่ครั้งเดียว ทำให้ feature เพิ่มขึ้น 2 เท่าโดยไม่เพิ่ม signal — script จึงเลือก **Model A (unigram)** ตามกติกา
-"F1 เท่ากัน → CV F1 สูงกว่า → feature น้อยกว่า" หาก dataset ใหญ่ขึ้นและมีประโยคยาวขึ้น bigram น่าจะเริ่มมีประโยชน์ (เช่นแยก `ตัว เหี้ย` ออกจาก `ไอ้ เหี้ย`)
+กติกาเลือกโมเดล: **F1 บน test ที่ tuned threshold → CV F1 → vocab น้อยกว่า**
 
-**Accuracy อย่างเดียวไม่พอ** — ต้องดู confusion matrix
+Model C ถูกเลือกเพราะ F1 สูงสุดและ CV F1 สูงกว่ามาก char n-gram จับ substring ของคำหยาบได้แม้ train ไม่เคยเห็นทั้งคำ — tradeoff คือ FP เพิ่มขึ้นเล็กน้อยและ threshold ต่ำลงเพราะ FN แพงกว่า FP
+
+`python -m src.evaluate` วัด **pipeline + lexicon + allowlist** (ทาง inference จริง):
 
 ```text
                  pred polite  pred profanity
-actual polite             47               0     ← False Positive = 0 (ไม่บล็อกคนสุภาพผิด)
-actual profanity           2              45     ← False Negative = 2 (คำหยาบหลุด)
+actual polite             46               7     ← False Positive (lexicon ดันบางประโยคสุภาพ)
+actual profanity           0              64     ← False Negative = 0 บน test ชุดนี้
 ```
-
-2 แถวที่หลุดคือ `ระยำ` และ `อีดอก` — คำเดี่ยวที่มีใน dataset ครั้งเดียวและตกไปอยู่ใน test split พอดี
-model จึงไม่เคยเห็นตอน train (ข้อจำกัดของ dataset เล็ก + word-level features)
 
 ### Probe cases (plan §11) — `python -m src.evaluate`
 
 | Text | Group | Expected | Predicted | Confidence | OK |
 |---|---|---|---|---:|:-:|
-| สวัสดีครับ | normal | polite | polite | 0.95 | ✅ |
-| ขอบคุณครับ | normal | polite | polite | 0.96 | ✅ |
-| วันนี้อากาศดี | normal | polite | polite | 0.91 | ✅ |
-| ช่วยผมหน่อยครับ | normal | polite | polite | 0.97 | ✅ |
+| สวัสดีครับ | normal | polite | polite | 0.97 | ✅ |
+| ขอบคุณครับ | normal | polite | polite | 0.99 | ✅ |
+| วันนี้อากาศดี | normal | polite | polite | 0.94 | ✅ |
+| ช่วยผมหน่อยครับ | normal | polite | polite | 0.99 | ✅ |
 | ไอ้สัส | profanity | profanity | profanity | 1.00 | ✅ |
-| เหี้ยมาก | profanity | profanity | profanity | 0.98 | ✅ |
-| มึงโง่จริงๆ | profanity | profanity | profanity | 0.99 | ✅ |
+| เหี้ยมาก | profanity | profanity | profanity | 0.99 | ✅ |
+| มึงโง่จริงๆ | profanity | profanity | profanity | 1.00 | ✅ |
 | ไอ้ สัส | obfuscated | profanity | profanity | 1.00 | ✅ |
 | มึงงง | obfuscated | profanity | profanity | 0.99 | ✅ |
-| เหี้e | obfuscated | profanity | profanity | 0.78 | ✅ (ต่ำกว่า threshold → review) |
-| สั ส | obfuscated | profanity | profanity | 0.94 | ✅ |
-| ไอ-สัส | obfuscated | profanity | profanity | 0.82 | ✅ |
-| ตัวเหี้ยเป็นสัตว์ชนิดหนึ่ง | context | polite | profanity | 0.56 | ❌ (ต่ำกว่า threshold → review) |
+| เหี้e | obfuscated | profanity | profanity | 0.99 | ✅ |
+| สั ส | obfuscated | profanity | profanity | 0.98 | ✅ |
+| ไอ-สัส | obfuscated | profanity | profanity | 0.98 | ✅ |
+| ตัวเหี้ยเป็นสัตว์ชนิดหนึ่ง | context | polite | polite | 0.81 | ✅ |
 
-กรณี obfuscated ผ่านทั้งหมดเพราะ normalization ปิดช่องว่าง/ยุบตัวซ้ำ ส่วน `เหี้e` ผ่านด้วย confidence ต่ำ
-(tokenizer แตกเป็น `เห` `ี้` `e` ซึ่ง model เรียนจากตัวอย่างในชุด train) กรณี context ทายผิดตามคาด แต่ถูก flag ให้ review
+`เหี้e` ผ่านเพราะ lookalike `e→ย` หลังอักษรไทย กรณี `ตัวเหี้ย…` ผ่านเพราะ context allowlist — pattern ใหม่ที่ไม่อยู่ในลิสต์ยัง FP ได้
 
 ## 9. Prediction
 
@@ -221,23 +224,24 @@ predict("มึงนี่โง่จริงๆ")
   "category": "profanity",
   "confidence": 0.9879,
   "needs_review": false,
-  "threshold": 0.8,
+  "threshold": 0.85,
+  "decision_threshold": 0.326,
   "profanity_probability": 0.9879,
-  "polite_probability": 0.0121
+  "polite_probability": 0.0121,
+  "decision_source": "hybrid",
+  "lexicon_hits": ["มึง"]
 }
 ```
 
-### Confidence threshold
+### Confidence / decision threshold
 
-* `label` / `category` ตัดที่ probability 0.5 (argmax)
-* `confidence` = probability ของ class ที่ทาย
-* `needs_review = confidence < threshold` — default `0.80` ปรับได้ด้วย env `PROFANITY_THRESHOLD=0.9`
-  หรือ `ProfanityPredictor(threshold=0.9)` โดยไม่ต้อง train ใหม่
-
-```text
-confidence >= 0.80 → เชื่อผลได้
-confidence <  0.80 → uncertain / ส่งให้คน review
-```
+* `label` ตัดที่ `P(profanity) >= decision_threshold`
+* `decision_threshold` **tune จาก CV probabilities** ตอน `src.train` โดยลด `FP×PROFANITY_FP_COST + FN×PROFANITY_FN_COST` (default FN แพงกว่า FP นิดหน่อย: 1.5 vs 1.0) แล้วเก็บใน `models/model_metadata.json`
+* override ตอนรันด้วย `PROFANITY_DECISION_THRESHOLD=0.4` โดยไม่ต้อง train ใหม่
+* `needs_review` เมื่อ `|P(profanity) - decision_threshold| < review_margin` (default `0.15`)
+  ปรับด้วย `PROFANITY_REVIEW_MARGIN` หรือของเก่า `PROFANITY_THRESHOLD` (ถูกแปลงเป็น `1 - value`)
+* แชทสาธารณะที่กลัวบล็อกคนสุภาพ → เพิ่ม `PROFANITY_FP_COST` แล้ว train ใหม่ (threshold สูงขึ้น ยอม FN)
+* ฟิลเตอร์เข้ม → เพิ่ม `PROFANITY_FN_COST` (threshold ต่ำลง ยอม FP)
 
 ### CLI demo
 
@@ -252,8 +256,8 @@ Prediction: PROFANITY
 Confidence: 100%
 
 > ตัวเหี้ยเป็นสัตว์ชนิดหนึ่ง
-Prediction: PROFANITY (uncertain — below threshold, needs review)
-Confidence: 56%
+Prediction: POLITE
+Confidence: …   # allowlist ลด P(profanity) เมื่อเป็นบริบทสัตว์ / อธิบายคำ
 ```
 
 ## 10. REST API
@@ -321,11 +325,13 @@ Validation: ข้อความว่าง / ไม่มี field `text` / �
 ## 11. Tests
 
 ```bash
-pytest          # 37 tests
+pytest
 ```
 
-* `tests/test_preprocessing.py` — normalization, tokenization, stopword protection, obfuscated variants map to same tokens
-* `tests/test_predict.py` — result schema, normal/profanity cases (assert), obfuscated cases (**report only** ตาม plan), threshold
+* `tests/test_preprocessing.py` — normalization, lookalike, rude emoji, tokenization, stopword protection
+* `tests/test_lexicon.py` — gazetteer hits, allowlist, hybrid boost
+* `tests/test_threshold.py` — cost-based threshold tuning
+* `tests/test_predict.py` — result schema, normal/profanity cases (assert), obfuscated cases (**report only** ตาม plan)
 * `tests/test_api.py` — `/health`, `/predict`, `/predict/batch`, validation, model loaded once
 
 test ที่ต้องใช้ model จะถูก skip อัตโนมัติถ้ายังไม่ได้รัน `python -m src.train`
@@ -341,8 +347,7 @@ TF-IDF เป็น bag-of-words ไม่เข้าใจบริบท ค�
 "ตัวเหี้ยเป็นสัตว์ชนิดหนึ่ง"    → ชื่อสัตว์ ไม่ได้ด่า
 ```
 
-model ปัจจุบันทาย `ตัวเหี้ยเป็นสัตว์ชนิดหนึ่ง` เป็น profanity (0.56) — เป็น **false positive จาก context**
-threshold ช่วยให้กรณีแบบนี้ถูกส่ง review แทนที่จะบล็อกทันที แต่ไม่ได้แก้ปัญหาที่ต้นเหตุ
+inference ใช้ **context allowlist** ลด P(profanity) เมื่อเจอแบบ `ตัวเหี้ย` / `คำว่าเหี้ย` — ยังไม่ใช่ความเข้าใจบริบทจริง ถ้าประโยคใหม่ไม่อยู่ใน pattern ยัง FP ได้
 
 ### Thai text variations
 
@@ -350,15 +355,15 @@ threshold ช่วยให้กรณีแบบนี้ถูกส่ง 
 |------------------------|--------------------------------------------------------------------|
 | spacing / punctuation  | จัดการได้ดีด้วย normalization (`ไอ้ สัส`, `ไอ-สัส`, `ส.ั.ส`)          |
 | repeated characters    | ยุบ ≥3 ตัว (`มึงงง`) — แต่ 2 ตัว (`มึงง`) ไม่ยุบ เพราะภาษาไทยมีตัวซ้ำจริง |
-| ตัวเลข/ละตินแทนอักษร    | ไม่มี lookalike map — พึ่ง model เรียนจากตัวอย่าง จึง confidence ต่ำ (`เหี้e` 0.78) |
+| ตัวเลข/ละตินแทนอักษร    | lookalike แบบจำกัดเมื่อตัวละตินติดอักษรไทย (`เหี้e`→`เหี้ย`) แมปกว้างเกินไปจะพังคำอังกฤษ |
 | slang / typo / สะกดใหม่ | ตรวจได้เฉพาะที่มีใน dataset (`เชี่ย`, `สาส`) คำใหม่จะหลุด (unigram ไม่ generalize) |
 | mixed Thai/English     | คำอังกฤษเป็น token ปกติ (`fuck`, `stupid`) แต่ vocabulary จำกัด          |
-| emoji                  | ถูกลบทิ้งใน normalization — เสีย signal เช่น 🖕                        |
-| คำหยาบใหม่/หายาก        | ถ้าไม่เคยเห็นตอน train จะหลุด (ตัวอย่างจริง: `ระยำ`, `อีดอก` ใน test set)     |
+| emoji                  | 🖕 ถูกเก็บเป็น token `emoji_rude` อีโมจิอื่นยังถูกลบ |
+| คำหยาบใหม่/หายาก        | lexicon ช่วยถ้าอยู่ใน gazetteer — คำใหม่ที่ไม่อยู่ทั้ง train และลิสต์ยังหลุด |
 
 ### Dataset quality
 
-model ดีได้เท่าที่ dataset ดี ชุดนี้มี 470 แถวที่เขียนขึ้นเอง ยังไม่ใช่ user-generated text จริง
+model ดีได้เท่าที่ dataset ดี ชุดนี้เขียนขึ้นเอง ยังไม่ใช่ user-generated text จริง
 dataset ที่ดีควรมี
 
 * จำนวนมากพอ (หลักพัน–หมื่น) และหลากหลาย domain (แชท เกม คอมเมนต์ รีวิว)
@@ -371,16 +376,14 @@ dataset ที่ดีควรมี
 
 ## 13. Future improvements (ยังไม่ทำใน POC)
 
-* **Character n-gram TF-IDF** (`analyzer="char_wb"`) — ทนต่อ typo / ตัวซ้ำ / ตัวแทนอักษรได้ดีกว่า word-level
 * **Word embeddings**: fastText (มี Thai pretrained), Word2Vec, thai2fit
 * **Transformer**: WangchanBERTa, Thai BERT, XLM-R — เข้าใจบริบท `ตัวเหี้ย` vs `ไอ้เหี้ย`
 * **Sequence models**: LSTM / BiGRU บน token embeddings
 * **Context-aware classification** โดยดูข้อความก่อนหน้าใน conversation
 * **Multi-class moderation**: profanity / toxicity / hate speech / harassment / sarcasm
 * **Profanity severity score** (mild → severe) แทน binary
-* **Lookalike / leet normalization** และ Thai-specific spelling variation dictionary
+* ขยาย lookalike dictionary แบบ Thai-specific ที่กว้างขึ้น (ตอนนี้จงใจแคบ)
 * Active learning: เก็บกรณี `needs_review` ให้คนติดป้ายแล้วนำกลับมา train
-* Threshold tuning ด้วย precision-recall curve ตาม cost ของ FP vs FN ในแต่ละ use case
 
 เป้าหมายคือให้ POC นี้เป็น **baseline** สำหรับ benchmark กับ model ที่ซับซ้อนขึ้นใน phase ถัดไป
 
@@ -390,10 +393,10 @@ dataset ที่ดีควรมี
 - [x] save / load model ได้ (joblib Pipeline)
 - [x] รับข้อความภาษาไทยใหม่ → classify `polite` / `profanity` + confidence
 - [x] evaluation metrics: accuracy, precision, recall, F1, confusion matrix, CV
-- [x] เปรียบเทียบ unigram vs unigram+bigram (`reports/evaluation.md`)
+- [x] เปรียบเทียบ unigram vs unigram+bigram vs word+char n-gram (`reports/evaluation.md`)
 - [x] REST API (`/health`, `/predict`) — model load ครั้งเดียว
 - [x] CLI demo (`python -m src.predict`)
-- [x] automated tests (`pytest`, 37 tests)
+- [x] automated tests (`pytest`)
 - [x] ไม่มี hard-coded absolute paths
 - [x] training และ inference ใช้ preprocessing pipeline เดียวกัน (ฝังใน Pipeline)
 

@@ -37,23 +37,66 @@ PROTECTED_WORDS = frozenset(
         # polite particles
         "ครับ", "ค่ะ", "คะ", "นะ", "นะคะ", "นะครับ", "จ้ะ", "จ้า", "ครับผม",
         "กรุณา", "รบกวน", "ขอโทษ", "ขอบคุณ", "ขออนุญาต", "โปรด",
-        # rude pronouns / particles
+        # rude pronouns / particles / high-signal swear stems
         "กู", "มึง", "ไอ้", "อี", "แม่ง", "ห่า", "เวร", "ว่ะ", "วะ", "เอ๊ย",
         "ตาย", "ซะ", "โคตร",
+        "สัส", "เหี้ย", "ควาย", "ระยำ", "เชี่ย", "ชิบหาย", "ฉิบหาย",
+        "emoji_rude",
     }
 )
 
 _THAI = "฀-๿"
 _RE_REPEATED = re.compile(r"(.)\1{2,}", flags=re.UNICODE)  # 3+ repeats -> 1
+_RE_REPEATED_ALL = re.compile(r"(.)\1+", flags=re.UNICODE)
 _RE_THAI_GAP = re.compile(rf"(?<=[{_THAI}])[\s\-_.,!?*'\"~/|+·]+(?=[{_THAI}])")
-_RE_KEEP = re.compile(rf"[^{_THAI}a-z0-9\s]")  # drop symbols / emoji / punctuation
+_RE_KEEP = re.compile(rf"[^{_THAI}a-z0-9_\s]")  # drop symbols / leftover emoji
 _RE_WS = re.compile(r"\s+")
+
+# Latin/digit lookalikes applied only when the char sits next to Thai.
+# Keep this map tight — broad replacements wreck English tokens like "ok".
+_LOOKALIKE_NEXT_TO_THAI = {
+    "e": "ย",  # เหี้e → เหี้ย (e stands in for ย, not the vowel ี)
+    "3": "ย",
+    "y": "ย",
+    "a": "า",
+    "u": "ู",
+    "v": "ว",
+    "0": "อ",
+    "x": "",
+    "s": "ส",
+}
+_RE_LOOKALIKE = re.compile(rf"(?<=[{_THAI}])([a-z0-9])")
+
+# Profanity-bearing emoji kept as an explicit token (everything else is dropped).
+RUDE_EMOJI = frozenset("🖕")
+EMOJI_RUDE_TOKEN = "emoji_rude"
 
 
 @lru_cache(maxsize=1)
 def get_stopwords() -> frozenset:
     """Stopword list actually used: PyThaiNLP list minus PROTECTED_WORDS."""
     return frozenset(thai_stopwords()) - PROTECTED_WORDS
+
+
+def collapse_all_repeats(text: str) -> str:
+    """Collapse every run of 2+ identical characters. Used for lexicon matching."""
+    return _RE_REPEATED_ALL.sub(r"\1", text)
+
+
+def apply_lookalikes(text: str) -> str:
+    """Map leet/latin stand-ins that sit after a Thai character (เหี้e → เหี้ย)."""
+
+    def _repl(match: re.Match) -> str:
+        ch = match.group(1)
+        return _LOOKALIKE_NEXT_TO_THAI.get(ch, ch)
+
+    return _RE_LOOKALIKE.sub(_repl, text)
+
+
+def _preserve_rude_emoji(text: str) -> str:
+    if not any(ch in RUDE_EMOJI for ch in text):
+        return text
+    return "".join(f" {EMOJI_RUDE_TOKEN} " if ch in RUDE_EMOJI else ch for ch in text)
 
 
 def normalize_text(text: str) -> str:
@@ -65,6 +108,8 @@ def normalize_text(text: str) -> str:
     'มึง'
     >>> normalize_text("ไอ-สัส!!!")
     'ไอสัส'
+    >>> normalize_text("เหี้e")
+    'เหี้ย'  # latin e → ย when it follows Thai script
     """
     if text is None:
         return ""
@@ -72,9 +117,11 @@ def normalize_text(text: str) -> str:
     text = unicodedata.normalize("NFC", text)
     text = thai_normalize(text)  # fixes duplicated vowels/tone marks, ordering
     text = text.lower()
+    text = _preserve_rude_emoji(text)
     text = _RE_REPEATED.sub(r"\1", text)  # "สัสสส" -> "สัส", "!!!" -> "!"
     text = _RE_THAI_GAP.sub("", text)  # "สั ส" -> "สัส", "ไอ-สัส" -> "ไอสัส"
-    text = _RE_KEEP.sub(" ", text)  # remove punctuation / emoji
+    text = apply_lookalikes(text)
+    text = _RE_KEEP.sub(" ", text)  # remove punctuation / leftover emoji
     text = _RE_WS.sub(" ", text).strip()
     return text
 
